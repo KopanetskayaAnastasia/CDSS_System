@@ -12,6 +12,8 @@ import uuid
 import os
 from sqlalchemy import func
 from fastapi.responses import Response
+from typing import List
+from fastapi import UploadFile, File, Form
 
 from .database import get_db
 from .models import Doctor, Dialogue, Message, Citation, Patient, ClinicalGuideline, ChunkMetadata, Role, AuditLog
@@ -21,7 +23,10 @@ from .memory import memory_manager
 from .auth import auth_handler
 from .utils import log_audit
 from .ingestion import ingestion_pipeline, process_and_index
-
+import logging
+logger = logging.getLogger(__name__)
+from src.extractor.medical_extractor import get_extractor
+from src.extractor.medical_extractor import get_extractor
 router = APIRouter()
 generator = Generator()
 
@@ -102,12 +107,18 @@ def login(req: LoginRequest, db: Session = Depends(get_db)):
 
 
 @router.post("/chat", response_model=ChatResponse)
-def chat(req: ChatRequest, db: Session = Depends(get_db), current_doctor=Depends(auth_handler.get_current_user)):
+def chat(
+        req: ChatRequest,
+        background_tasks: BackgroundTasks,
+        db: Session = Depends(get_db),
+        current_doctor=Depends(auth_handler.get_current_user)
+):
     start_time = datetime.now()
 
-    new_uuid = str(uuid.uuid4())
+    # Создаем новый UUID для сессии
+    session_id = str(uuid.uuid4())
     dialogue = Dialogue(
-        session_uuid=new_uuid,
+        session_uuid=session_id,
         doctor_id=current_doctor.id,
         patient_id=req.patient_id,
         role_id=current_doctor.role_id,
@@ -116,8 +127,8 @@ def chat(req: ChatRequest, db: Session = Depends(get_db), current_doctor=Depends
     )
     db.add(dialogue)
     db.flush()
-    session_id = new_uuid
 
+    # Сохраняем сообщение пользователя
     user_message = Message(
         dialogue_id=dialogue.id,
         doctor_id=current_doctor.id,
@@ -130,8 +141,10 @@ def chat(req: ChatRequest, db: Session = Depends(get_db), current_doctor=Depends
     db.add(user_message)
     db.flush()
 
+    # Поиск контекста
     context = retriever.hybrid_search(req.query)
 
+    # Получаем историю диалога
     history = db.query(Message).filter(
         Message.dialogue_id == dialogue.id,
         Message.sender.in_(['user', 'assistant'])
@@ -142,8 +155,15 @@ def chat(req: ChatRequest, db: Session = Depends(get_db), current_doctor=Depends
         for m in history[:-1]
     ]
 
-    facts = memory_manager.get_patient_facts(db, req.patient_id) if req.patient_id else []
+    # Получаем факты пациента
+    facts = []
+    if req.patient_id:
+        try:
+            facts = memory_manager.get_patient_facts(db, req.patient_id)
+        except Exception as e:
+            logger.warning(f"Could not get patient facts: {e}")
 
+    # Генерация ответа
     search_confidence = sum(chunk.get("score", 0.5) for chunk in context) / len(context) if context else 0.0
     if search_confidence > 1:
         search_confidence = min(search_confidence / 15.0, 1.0)
@@ -152,6 +172,7 @@ def chat(req: ChatRequest, db: Session = Depends(get_db), current_doctor=Depends
 
     processing_time = int((datetime.now() - start_time).total_seconds() * 1000)
 
+    # Сохраняем ответ ассистента
     assistant_message = Message(
         dialogue_id=dialogue.id,
         doctor_id=current_doctor.id,
@@ -168,6 +189,7 @@ def chat(req: ChatRequest, db: Session = Depends(get_db), current_doctor=Depends
     db.add(assistant_message)
     db.flush()
 
+    # Сохраняем цитаты
     for citation in result.get("citations", []):
         cos_sim = citation.get("cosine_similarity", 0.5)
         if cos_sim > 1:
@@ -195,15 +217,63 @@ def chat(req: ChatRequest, db: Session = Depends(get_db), current_doctor=Depends
         )
         db.add(cit)
 
+    # Логируем действие
     log_audit(db, current_doctor.id, "query", {"query": req.query, "confidence": result.get("confidence", 0.0)})
 
     db.commit()
+
+    # ===== ИЗВЛЕЧЕНИЕ ФАКТОВ (исправленное) =====
+    # Проверяем, есть ли пациент
+    if req.patient_id:
+        try:
+            # Импортируем здесь, чтобы избежать проблем с циклическими импортами
+            from src.extractor.medical_extractor import get_extractor
+            from src.database import SessionLocal
+
+            extractor = get_extractor()
+            dialogue_id = dialogue.id
+            patient_id = req.patient_id
+
+            def extract_facts_task(d_id: int, p_id: int):
+                """Фоновая задача для извлечения фактов"""
+                import logging
+                task_logger = logging.getLogger(__name__)
+
+                # Создаем НОВУЮ сессию для фоновой задачи
+                bg_db = SessionLocal()
+                try:
+                    task_logger.info(f"🔍 Начинаем извлечение фактов для диалога {d_id}, пациента {p_id}")
+
+                    # Извлекаем факты
+                    facts = extractor.extract_facts_from_dialogue(d_id, bg_db)
+                    task_logger.info(f"✅ Извлечено {len(facts)} фактов для диалога {d_id}")
+
+                    # Логируем факты
+                    for f in facts:
+                        task_logger.info(f"   Факт: {f['fact_type']} = {f['fact_value']} (conf: {f['confidence']})")
+
+                except Exception as e:
+                    task_logger.error(f"❌ Ошибка извлечения фактов: {e}")
+                    import traceback
+                    traceback.print_exc()
+                finally:
+                    bg_db.close()
+
+            # Добавляем задачу в фон
+            background_tasks.add_task(extract_facts_task, dialogue_id, patient_id)
+            logger.info(f"✅ Задача извлечения фактов запланирована для диалога {dialogue_id}")
+
+        except Exception as e:
+            logger.error(f"❌ Не удалось запустить извлечение фактов: {e}")
+            import traceback
+            traceback.print_exc()
+            # НЕ ПРОПАГИРУЕМ ОШИБКУ - чтобы ответ все равно пришел
 
     return ChatResponse(
         answer=result["answer"],
         citations=result.get("citations", []),
         confidence=result.get("confidence", 0.0),
-        session_id=str(session_id),
+        session_id=session_id,
         processing_time_ms=processing_time
     )
 
@@ -320,14 +390,26 @@ def get_guidelines(db: Session = Depends(get_db), current_doctor=Depends(auth_ha
         for g in guidelines
     ]
 
+
 @router.get("/admin/status")
 def admin_status(db: Session = Depends(get_db), current_doctor=Depends(auth_handler.get_current_user)):
     if current_doctor.role_id != 2:
         raise HTTPException(status_code=403, detail="Admin access required")
+
+    from .indexing import indexing_service
+    from .models import ChunkMetadata
+
     active = db.query(ClinicalGuideline).filter(ClinicalGuideline.is_active == True).count()
     total = db.query(ClinicalGuideline).count()
-    return {"active_guidelines": active, "total_guidelines": total}
+    total_chunks = db.query(ChunkMetadata).count()
+    chroma_chunk_count = indexing_service.get_chunk_count()
 
+    return {
+        "active_guidelines": active,
+        "total_guidelines": total,
+        "total_chunks": total_chunks,
+        "chroma_chunk_count": chroma_chunk_count
+    }
 
 @router.get("/dialogues/{dialogue_id}/export")
 def export_dialogue(
@@ -433,6 +515,54 @@ async def upload_guideline(
         return {"message": "OK", "guideline_id": result["guideline_id"]}
     else:
         raise HTTPException(status_code=400, detail=result["error"])
+
+
+@router.post("/admin/upload-multiple")
+async def upload_multiple_guidelines(
+        files: List[UploadFile] = File(...),
+        db: Session = Depends(get_db),
+        current_doctor=Depends(auth_handler.get_current_user)
+):
+    """Пакетная загрузка нескольких PDF-файлов"""
+    if current_doctor.role_id != 2:
+        raise HTTPException(status_code=403, detail="Admin access required")
+
+    results = []
+
+    for file in files:
+        if not file.filename.endswith('.pdf'):
+            results.append({
+                "filename": file.filename,
+                "success": False,
+                "error": "Not a PDF file"
+            })
+            continue
+
+        try:
+            content = await file.read()
+            title = os.path.splitext(file.filename)[0].replace("_", " ").replace("-", " ")
+            version = "1.0"
+            year = datetime.now().year
+
+            from .admin import admin_service
+            result = admin_service.upload_guideline(
+                db, content, file.filename, title, version, year, current_doctor.id
+            )
+
+            results.append({
+                "filename": file.filename,
+                "success": result["success"],
+                "guideline_id": result.get("guideline_id"),
+                "error": result.get("error")
+            })
+        except Exception as e:
+            results.append({
+                "filename": file.filename,
+                "success": False,
+                "error": str(e)
+            })
+
+    return {"success": True, "results": results}
 
 
 @router.post("/admin/reindex-all")
@@ -566,21 +696,26 @@ def get_admin_roles(db: Session = Depends(get_db), current_doctor=Depends(auth_h
 @router.post("/admin/reindex/{guideline_id}")
 def reindex_guideline(
         guideline_id: int,
+        background_tasks: BackgroundTasks,  # Добавьте для асинхронности
         db: Session = Depends(get_db),
-        current_doctor=Depends(auth_handler.get_current_user)
+        current_doctor=Depends(auth_handler.get_current_admin)
 ):
-    if current_doctor.role_id != 2:
-        raise HTTPException(status_code=403, detail="Admin access required")
-
+    """Переиндексация конкретной КР в фоне"""
     from .admin import admin_service
-    success = admin_service.reindex_guideline(db, guideline_id)
 
-    if success:
-        return {"success": True}
-    else:
-        raise HTTPException(status_code=400, detail="Reindex failed")
+    # Проверяем существование
+    guideline = db.query(ClinicalGuideline).filter(ClinicalGuideline.id == guideline_id).first()
+    if not guideline:
+        raise HTTPException(status_code=404, detail="Guideline not found")
 
+    # Запускаем в фоне, чтобы не вис API
+    def reindex_task():
+        with Session(db.bind) as bg_db:
+            admin_service.reindex_guideline(bg_db, guideline_id)
 
+    background_tasks.add_task(reindex_task)
+
+    return {"success": True, "message": f"Reindexing guideline {guideline_id} started in background"}
 
 @router.post("/import-patient-from-mis")
 def import_patient_from_mis(
@@ -606,3 +741,132 @@ def import_patient_from_mis(
             }
         }
     return {"success": False, "error": "Пациент не найден в МИС"}
+
+
+@router.post("/admin/doctors")
+def add_doctor(
+        doctor_data: DoctorCreate,
+        db: Session = Depends(get_db),
+        current_doctor=Depends(auth_handler.get_current_admin)  # только админ
+):
+    """Создание нового врача (только для администратора)"""
+    from .auth import auth_handler
+
+    # Проверка уникальности логина
+    existing = db.query(Doctor).filter(Doctor.login == doctor_data.login).first()
+    if existing:
+        raise HTTPException(status_code=400, detail="Doctor with this login already exists")
+
+    # Хэширование пароля
+    password_hash = auth_handler.hash_password(doctor_data.password)
+
+    new_doctor = Doctor(
+        login=doctor_data.login,
+        password_hash=password_hash,
+        full_name=doctor_data.full_name,
+        specialty=doctor_data.specialty,
+        role_id=1,  # Doctor role
+        is_active=True,
+        created_at=datetime.now()
+    )
+    db.add(new_doctor)
+    db.commit()
+    db.refresh(new_doctor)
+
+    log_audit(db, current_doctor.id, "add_doctor", {"doctor_id": new_doctor.id, "login": doctor_data.login})
+
+    return {"id": new_doctor.id, "login": new_doctor.login, "full_name": new_doctor.full_name}
+
+
+@router.put("/admin/doctors/{doctor_id}/toggle")
+def toggle_doctor_active(
+        doctor_id: int,
+        db: Session = Depends(get_db),
+        current_doctor=Depends(auth_handler.get_current_admin)
+):
+    """Включение/выключение врача"""
+    doctor = db.query(Doctor).filter(Doctor.id == doctor_id).first()
+    if not doctor:
+        raise HTTPException(status_code=404, detail="Doctor not found")
+
+    doctor.is_active = not doctor.is_active
+    db.commit()
+
+    log_audit(db, current_doctor.id, "toggle_doctor", {"doctor_id": doctor_id, "is_active": doctor.is_active})
+
+    return {"id": doctor.id, "is_active": doctor.is_active}
+
+
+@router.get("/patients/{patient_id}/facts")
+def get_patient_facts(
+        patient_id: int,
+        db: Session = Depends(get_db),
+        current_doctor=Depends(auth_handler.get_current_user)
+):
+    """Получение всех фактов о пациенте"""
+    from src.models import MedicalFact  # ← ДОБАВЬТЕ ЭТОТ ИМПОРТ
+
+    facts = db.query(MedicalFact).filter(
+        MedicalFact.patient_id == patient_id,
+        MedicalFact.is_active == True
+    ).all()
+
+    print(f"📋 Найдено {len(facts)} фактов для пациента {patient_id}")
+    for f in facts:
+        print(f"   - {f.fact_type}: {f.fact_value} (conf: {f.confidence})")
+
+    return [
+        {
+            "id": f.id,
+            "fact_type": f.fact_type,
+            "fact_value": f.fact_value,
+            "icd10_code": f.icd10_code,
+            "confidence": f.confidence,
+            "extracted_at": f.extracted_at.isoformat() if f.extracted_at else None
+        }
+        for f in facts
+    ]
+
+
+@router.delete("/admin/medical-facts/deduplicate")
+def deduplicate_medical_facts(
+        db: Session = Depends(get_db),
+        current_doctor=Depends(auth_handler.get_current_admin)
+):
+    """Удаление дублирующихся медицинских фактов"""
+    from src.models import MedicalFact
+    from sqlalchemy import func
+
+    # Находим дубликаты
+    duplicates = db.query(
+        MedicalFact.patient_id,
+        MedicalFact.fact_type,
+        func.lower(MedicalFact.fact_value).label('value_lower'),
+        func.count().label('count')
+    ).filter(
+        MedicalFact.is_active == True
+    ).group_by(
+        MedicalFact.patient_id,
+        MedicalFact.fact_type,
+        func.lower(MedicalFact.fact_value)
+    ).having(
+        func.count() > 1
+    ).all()
+
+    deleted_count = 0
+    for dup in duplicates:
+        # Находим все дубликаты
+        facts = db.query(MedicalFact).filter(
+            MedicalFact.patient_id == dup.patient_id,
+            MedicalFact.fact_type == dup.fact_type,
+            func.lower(MedicalFact.fact_value) == dup.value_lower,
+            MedicalFact.is_active == True
+        ).order_by(MedicalFact.id).all()
+
+        # Оставляем первый, остальные удаляем
+        for f in facts[1:]:
+            f.is_active = False
+            deleted_count += 1
+
+    db.commit()
+    return {"success": True, "deleted": deleted_count}

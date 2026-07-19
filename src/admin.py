@@ -167,24 +167,66 @@ class AdminService:
             return {"success": False, "error": str(e)}
 
     def reindex_guideline(self, db: Session, guideline_id: int) -> bool:
-        """Переиндексация КР"""
+        """Переиндексация КР с сохранением существующей записи"""
         guideline = db.query(ClinicalGuideline).filter(ClinicalGuideline.id == guideline_id).first()
         if not guideline:
             return False
 
-        from .ingestion import process_and_index
+        from .ingestion import ingestion_pipeline
+        from .indexing import indexing_service
+        from .models import ChunkMetadata
+
         try:
-            process_and_index(
+            # 1. Удаляем старые чанки из ChromaDB
+            indexing_service.delete_chunks_by_guideline(guideline_id)
+
+            # 2. Удаляем старые метаданные из PostgreSQL
+            db.query(ChunkMetadata).filter(ChunkMetadata.guideline_id == guideline_id).delete()
+
+            # 3. Переобрабатываем PDF
+            chunks, md5_hash, total_pages = ingestion_pipeline.process_pdf(
                 guideline.file_path,
-                guideline.uploaded_by,
-                guideline.title,
-                guideline.version,
-                guideline.year,
-                db
+                {
+                    "title": guideline.title,
+                    "version": guideline.version,
+                    "year": guideline.year,
+                    "uploaded_by": guideline.uploaded_by
+                }
             )
+
+            # 4. Индексируем в ChromaDB
+            indexing_service.index_chunks(chunks, guideline_id)
+
+            # 5. Сохраняем новые метаданные
+            for chunk in chunks:
+                chunk_meta = ChunkMetadata(
+                    chunk_id=chunk["chunk_id"],
+                    guideline_id=guideline_id,
+                    uploaded_by=guideline.uploaded_by,
+                    role_id=2,
+                    chunk_text=chunk["text"][:1000],
+                    page_number=chunk.get("page_number"),
+                    chunk_index=chunk.get("chunk_index", 0),
+                    bm25_indexed=True
+                )
+                db.add(chunk_meta)
+
+            # 6. Обновляем информацию о guideline
+            guideline.total_pages = total_pages
+            guideline.total_chunks = len(chunks)
+            guideline.md5_hash = md5_hash
+            db.commit()
+
+            # 7. Обновляем BM25
+            from .retriever import retriever
+            retriever.refresh_bm25()
+
+            logger.info(f"Reindexed guideline {guideline_id}: {len(chunks)} chunks")
             return True
+
         except Exception as e:
-            logger.error(f"Reindex failed: {e}")
+            logger.error(f"Reindex failed for {guideline_id}: {e}")
+            db.rollback()
             return False
 
     def upload_multiple_guidelines(

@@ -1,4 +1,3 @@
-#python
 """
 Streamlit UI для СППВР
 """
@@ -11,7 +10,7 @@ import os
 
 st.set_page_config(page_title="СППВР - Система поддержки принятия врачебных решений", page_icon="🏥", layout="wide")
 
-# === CSS (оставлен как в оригинале) ===
+# === CSS ===
 st.markdown("""
 <style>
     .stApp { background: linear-gradient(135deg, #0e1117 0%, #1a1f2e 100%); }
@@ -56,54 +55,85 @@ if "selected_patient_id" not in st.session_state:
 if "conversation_history" not in st.session_state:
     st.session_state.conversation_history = {}
 
-API_URL = os.getenv("API_URL", "http://localhost:8000")  # ← ИСПРАВЛЕНО
+API_URL = os.getenv("API_URL", "http://localhost:8000")
+
+
+# ============================================================
+# ФУНКЦИЯ ДЛЯ ОТОБРАЖЕНИЯ ФАКТОВ (ОПРЕДЕЛЕНА ДО ВЫЗОВА!)
+# ============================================================
+def display_patient_facts(patient_id: int):
+    """Отображение медицинских фактов о пациенте"""
+    if not patient_id:
+        return
+
+    headers = {"Authorization": f"Bearer {st.session_state.token}"}
+    try:
+        response = requests.get(f"{API_URL}/patients/{patient_id}/facts", headers=headers, timeout=10)
+        if response.status_code == 200:
+            facts = response.json()
+            if facts:
+                st.sidebar.markdown("### 📋 Медицинские факты")
+                for fact in facts:
+                    fact_type_emoji = {
+                        'diagnosis': '🩺',
+                        'symptom': '🤒',
+                        'medication': '💊',
+                        'allergy': '⚠️'
+                    }
+                    emoji = fact_type_emoji.get(fact['fact_type'], '📌')
+                    st.sidebar.markdown(f"{emoji} **{fact['fact_type'].capitalize()}**: {fact['fact_value']}")
+                    if fact.get('icd10_code'):
+                        st.sidebar.caption(f"МКБ-10: {fact['icd10_code']}")
+                    st.sidebar.caption(f"Уверенность: {fact['confidence']}")
+                    st.sidebar.divider()
+    except Exception as e:
+        st.sidebar.caption(f"Ошибка загрузки фактов: {e}")
+
+
+# ============================================================
 
 def get_user_info(token: str) -> dict:
     try:
         import base64
         import json
-        
-        # Разделяем JWT токен
+
         parts = token.split('.')
         if len(parts) < 2:
             return {"role": "Doctor", "login": "unknown"}
-        
-        # Декодируем payload (вторая часть)
+
         payload_base64 = parts[1]
-        # Добавляем padding если нужно
         padding = 4 - len(payload_base64) % 4
         if padding != 4:
             payload_base64 += '=' * padding
-        
+
         payload_json = base64.b64decode(payload_base64).decode('utf-8')
         payload = json.loads(payload_json)
-        
+
         role_id = payload.get("role_id", 1)
         login = payload.get("login", "unknown")
-        
-        print(f"DEBUG: role_id={role_id}, login={login}")  # Для отладки в логах
-        
+
         return {"role": "Admin" if role_id == 2 else "Doctor", "login": login}
     except Exception as e:
-        print(f"Error decoding token: {e}")
         return {"role": "Doctor", "login": "unknown"}
+
 
 def login():
     st.sidebar.markdown("## 🔐 Авторизация")
     with st.sidebar.form("login_form"):
-        login = st.text_input("Логин")
+        login_input = st.text_input("Логин")
         password = st.text_input("Пароль", type="password")
         submitted = st.form_submit_button("🔓 Войти", use_container_width=True)
         if submitted:
             try:
-                response = requests.post(f"{API_URL}/auth/login", json={"login": login, "password": password}, timeout=6000)
+                response = requests.post(f"{API_URL}/auth/login", json={"login": login_input, "password": password},
+                                         timeout=6000)
                 if response.status_code == 200:
                     data = response.json()
                     st.session_state.token = data["access_token"]
                     user_info = get_user_info(data["access_token"])
                     st.session_state.logged_in = True
                     st.session_state.user_role = user_info["role"]
-                    st.session_state.user_name = login
+                    st.session_state.user_name = login_input
                     st.rerun()
                 else:
                     st.error("❌ Неверный логин или пароль")
@@ -114,7 +144,8 @@ def login():
 
 
 def logout():
-    for key in ["token", "logged_in", "user_role", "user_name", "messages", "session_id", "selected_patient_id", "selected_patient_name"]:
+    for key in ["token", "logged_in", "user_role", "user_name", "messages", "session_id", "selected_patient_id",
+                "selected_patient_name"]:
         st.session_state[key] = None if key not in ["messages"] else []
     st.session_state.logged_in = False
     st.rerun()
@@ -146,7 +177,6 @@ def send_message(query: str):
             with st.chat_message("assistant"):
                 st.markdown(answer)
 
-                # ОТОБРАЖЕНИЕ CONFIDENCE
                 if confidence >= 0.7:
                     st.success(f"🎯 Уровень доверенности: {confidence * 100:.1f}%")
                 elif confidence >= 0.4:
@@ -170,7 +200,6 @@ def send_message(query: str):
                                 st.markdown(f"🔗 [Открыть PDF]({pdf_url})")
                             st.divider()
 
-            # Сохранение в историю
             session_key = st.session_state.session_id
             if session_key not in st.session_state.conversation_history:
                 st.session_state.conversation_history[session_key] = []
@@ -185,6 +214,7 @@ def send_message(query: str):
             st.error(f"❌ Ошибка API: {response.status_code}")
     except Exception as e:
         st.error(f"❌ {e}")
+
 
 def load_history_session(session_id: str):
     if session_id in st.session_state.conversation_history:
@@ -326,7 +356,10 @@ def patients_page():
             submitted = st.form_submit_button("Добавить")
             if submitted and full_name:
                 headers = {"Authorization": f"Bearer {st.session_state.token}"}
-                requests.post(f"{API_URL}/patients", json={"full_name": full_name, "snils": snils, "policy_number": policy_number, "date_of_birth": date_of_birth.isoformat() if date_of_birth else None}, headers=headers)
+                requests.post(f"{API_URL}/patients",
+                              json={"full_name": full_name, "snils": snils, "policy_number": policy_number,
+                                    "date_of_birth": date_of_birth.isoformat() if date_of_birth else None},
+                              headers=headers)
                 st.rerun()
 
     with st.expander("🔄 Импорт из МИС", expanded=False):
@@ -379,15 +412,17 @@ def doctors_page():
         with st.form("add_doctor_form"):
             col1, col2 = st.columns(2)
             with col1:
-                login = st.text_input("Логин")
+                login_input = st.text_input("Логин")
                 full_name = st.text_input("ФИО")
             with col2:
                 password = st.text_input("Пароль", type="password")
                 specialty = st.text_input("Специальность")
             submitted = st.form_submit_button("Добавить")
-            if submitted and login and password and full_name:
+            if submitted and login_input and password and full_name:
                 headers = {"Authorization": f"Bearer {st.session_state.token}"}
-                requests.post(f"{API_URL}/admin/doctors", json={"login": login, "password": password, "full_name": full_name, "specialty": specialty}, headers=headers)
+                requests.post(f"{API_URL}/admin/doctors",
+                              json={"login": login_input, "password": password, "full_name": full_name,
+                                    "specialty": specialty}, headers=headers)
                 st.rerun()
 
     st.markdown("### 📋 Список врачей")
@@ -429,7 +464,8 @@ def upload_kr_page():
             data = {"title": title, "version": version, "year": year}
             headers = {"Authorization": f"Bearer {st.session_state.token}"}
             with st.spinner("Обработка PDF и индексация..."):
-                response = requests.post(f"{API_URL}/admin/upload", files=files, data=data, headers=headers, timeout=600)
+                response = requests.post(f"{API_URL}/admin/upload", files=files, data=data, headers=headers,
+                                         timeout=600)
             if response.status_code == 200:
                 st.success("✅ КР успешно загружена!")
                 st.rerun()
@@ -460,22 +496,28 @@ def select_patient_sidebar():
     st.sidebar.markdown("---")
     st.sidebar.markdown("## 🩺 Пациент")
     headers = {"Authorization": f"Bearer {st.session_state.token}"}
-    response = requests.get(f"{API_URL}/patients", headers=headers)
-    patients = [{"id": None, "full_name": "🚫 Без пациента"}]
-    if response.status_code == 200:
-        patients.extend(response.json())
-    selected_name = st.sidebar.selectbox("Выберите пациента", options=[p["full_name"] for p in patients], index=0)
-    for p in patients:
-        if p["full_name"] == selected_name:
-            st.session_state.selected_patient_id = p["id"]
-            st.session_state.selected_patient_name = None if p["id"] is None else selected_name
-            break
-    if st.session_state.selected_patient_id:
-        st.sidebar.success(f"👤 {selected_name}")
+    try:
+        response = requests.get(f"{API_URL}/patients", headers=headers, timeout=10)
+        patients = [{"id": None, "full_name": "🚫 Без пациента"}]
+        if response.status_code == 200:
+            patients.extend(response.json())
+        selected_name = st.sidebar.selectbox("Выберите пациента", options=[p["full_name"] for p in patients], index=0)
+        for p in patients:
+            if p["full_name"] == selected_name:
+                st.session_state.selected_patient_id = p["id"]
+                st.session_state.selected_patient_name = None if p["id"] is None else selected_name
+                break
+        if st.session_state.selected_patient_id:
+            st.sidebar.success(f"👤 {selected_name}")
+
+        # ===== ВЫЗОВ ФУНКЦИИ (ОПРЕДЕЛЕНА ВЫШЕ!) =====
+        display_patient_facts(st.session_state.selected_patient_id)
+    except Exception as e:
+        st.sidebar.error(f"Ошибка загрузки пациентов: {e}")
 
 
 def chat_interface():
-    """Отображение чата и поля ввода (вынесено за пределы tabs)"""
+    """Отображение чата и поля ввода"""
     for msg in st.session_state.messages:
         with st.chat_message(msg["role"]):
             st.markdown(msg["content"])
@@ -494,7 +536,6 @@ def chat_interface():
 # ========== НОВЫЕ АДМИН-СТРАНИЦЫ ==========
 
 def upload_multiple_kr_page():
-    """Страница пакетной загрузки КР"""
     st.markdown("## 📦 Пакетная загрузка клинических рекомендаций")
     st.markdown("Загрузите несколько PDF-файлов одновременно")
 
@@ -530,7 +571,6 @@ def upload_multiple_kr_page():
 
 
 def reindex_all_page():
-    """Страница переиндексации всех КР"""
     st.markdown("## 🔄 Переиндексация базы знаний")
     st.markdown("Это может занять несколько минут в зависимости от количества КР")
 
@@ -541,7 +581,7 @@ def reindex_all_page():
             response = requests.post(
                 f"{API_URL}/admin/reindex-all",
                 headers=headers,
-                timeout=600  # ← ИЗМЕНИТЬ с 10 на 600
+                timeout=600
             )
 
         if response.status_code == 200:
@@ -554,8 +594,8 @@ def reindex_all_page():
 def admin_panel():
     admin_tabs = st.tabs([
         "📄 Загрузить КР",
-        "📦 Пакетная загрузка",   # НОВАЯ
-        "🔄 Переиндексация",       # НОВАЯ
+        "📦 Пакетная загрузка",
+        "🔄 Переиндексация",
         "📚 Управление КР",
         "👥 Пациенты",
         "👨‍⚕️ Врачи",
@@ -589,16 +629,13 @@ def admin_panel():
     with admin_tabs[10]:
         admin_dialogues_page()
 
-# ========== НОВЫЕ АДМИН-СТРАНИЦЫ ==========
 
 def audit_logs_page():
-    """Страница журнала аудита"""
     st.markdown("## 📋 Журнал аудита")
     st.markdown("Все действия пользователей в системе")
 
     headers = {"Authorization": f"Bearer {st.session_state.token}"}
 
-    # Фильтры
     col1, col2, col3 = st.columns(3)
     with col1:
         action_filter = st.selectbox(
@@ -612,7 +649,6 @@ def audit_logs_page():
     with col3:
         limit = st.selectbox("Записей на страницу", [50, 100, 200], index=0)
 
-    # Параметры запроса
     params = {"limit": limit, "offset": 0}
     if action_filter != "Все":
         params["action_type"] = action_filter
@@ -633,7 +669,6 @@ def audit_logs_page():
 
         st.caption(f"Всего записей: {data.get('total', 0)}")
 
-        # Таблица с логами
         for log in logs:
             with st.container():
                 col1, col2, col3, col4 = st.columns([2, 2, 2, 3])
@@ -663,7 +698,6 @@ def audit_logs_page():
 
 
 def stats_page():
-    """Страница расширенной статистики"""
     st.markdown("## 📈 Статистика использования")
 
     headers = {"Authorization": f"Bearer {st.session_state.token}"}
@@ -672,7 +706,6 @@ def stats_page():
     if response.status_code == 200:
         stats = response.json()
 
-        # Основные метрики
         col1, col2, col3, col4 = st.columns(4)
         with col1:
             st.metric("👨‍⚕️ Врачи", stats.get("doctors", {}).get("total", 0))
@@ -686,7 +719,6 @@ def stats_page():
 
         st.markdown("---")
 
-        # Статистика по КР
         col1, col2 = st.columns(2)
         with col1:
             st.subheader("📚 Клинические рекомендации")
@@ -704,14 +736,12 @@ def stats_page():
 
         st.markdown("---")
 
-        # Популярные действия
         st.subheader("📊 Популярные действия")
         popular = stats.get("popular_actions", [])
         if popular:
             for action in popular:
                 st.write(f"- {action.get('action', '?')}: {action.get('count', 0)} раз")
 
-        # Дневная активность
         st.subheader("📅 Активность по дням")
         daily = stats.get("daily_activity", [])
         if daily:
@@ -722,7 +752,6 @@ def stats_page():
 
 
 def roles_page():
-    """Страница управления ролями (просмотр)"""
     st.markdown("## 🔧 Роли пользователей")
 
     headers = {"Authorization": f"Bearer {st.session_state.token}"}
@@ -752,12 +781,10 @@ def roles_page():
 
 
 def admin_dialogues_page():
-    """Страница просмотра всех диалогов (для админа)"""
     st.markdown("## 📜 История всех диалогов")
 
     headers = {"Authorization": f"Bearer {st.session_state.token}"}
 
-    # Фильтры
     col1, col2 = st.columns(2)
     with col1:
         doctor_filter = st.text_input("ID врача (опционально)", placeholder="Введите ID врача")
@@ -793,7 +820,6 @@ def admin_dialogues_page():
                     st.caption(f"Дата: {d.get('started_at', '?')[:19] if d.get('started_at') else '?'}")
 
                 with col2:
-                    # КНОПКА ЭКСПОРТА PDF
                     if st.button(f"📎 Экспорт в PDF", key=f"export_{d.get('id')}"):
                         try:
                             headers = {"Authorization": f"Bearer {st.session_state.token}"}
@@ -842,7 +868,6 @@ with st.sidebar:
         login()
 
 if st.session_state.logged_in:
-    # Переключение между чатом и админкой (для админа)
     if st.session_state.user_role == "Admin":
         mode = st.radio("", ["💬 Чат", "⚙️ Администрирование"], horizontal=True, label_visibility="collapsed")
         if mode == "💬 Чат":

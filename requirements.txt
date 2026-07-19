@@ -18,7 +18,7 @@ huggingface-hub==0.20.3
 sentence-transformers==2.2.2
 pypdf==3.17.4
 scikit-learn==1.3.2
-numpy==1.24.3
+numpy==1.26.3
 rank-bm25==0.2.2
 
 # GigaChat
@@ -40,5 +40,12 @@ tiktoken==0.5.1
 reportlab==4.0.4
 
 #MIS FHIR INTEGRATION
-docling==2.0.0
+#docling==2.0.0
 requests==2.31.0
+
+# NLP
+spacy==3.7.2
+
+# Шрифты для PDF (устанавливаются через apt, но добавим для ясности)
+# fonts-dejavu-core
+# fonts-liberation
